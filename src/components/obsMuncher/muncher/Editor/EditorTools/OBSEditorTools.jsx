@@ -16,7 +16,8 @@ function OBSEditorTools({
   obs,
   setObs,
   isModified,
-  handleSaveOBS,
+  onSave,
+  showSaveButton = true,
   audioEnabled,
   setAudioEnabled,
   currentChapter,
@@ -82,11 +83,9 @@ function OBSEditorTools({
           }}
           gap={1}
         >
-          <SaveOBSButton
-            obs={obs}
-            isModified={isModified}
-            handleSave={handleSaveOBS}
-          />
+          {showSaveButton && (
+            <SaveOBSButton onClick={onSave} disabled={!isModified} />
+          )}
           <Box sx={{ display: "flex", alignItems: "center" }}>
             Audio
             <Switch
@@ -162,7 +161,7 @@ function OBSEditorTools({
             )}
           >
             <IconButton
-              disabled={isModified(obs[0])}
+              disabled={isModified}
               sx={{ transition: "color 0.3s ease" }}
               /* enables redirection based on the page */
               onClick={() =>

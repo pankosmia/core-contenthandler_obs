@@ -1,31 +1,78 @@
-import { useState, useEffect, useContext } from "react";
+import {
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useCallback,
+  forwardRef,
+  useImperativeHandle,
+} from "react";
 import Stack from "@mui/material/Stack";
 import Box from "@mui/material/Box";
 import { DialogContent, DialogContentText, useTheme } from "@mui/material";
+import { enqueueSnackbar } from "notistack";
 import AudioRecorder from "../Editor/EditorTools/AudioRecorder";
 import MarkdownField from "../../muncher/MarkdownField";
 import "../../muncher/OBSMuncher.css";
 import { PanDialog, PanDialogActions } from "pankosmia-rcl";
-import { debugContext as DebugContext } from "pankosmia-rcl";
-import { getText, postText } from "pankosmia-lib/http";
+import { getText } from "pankosmia-lib/http";
 import md5 from "md5";
 import OBSEditorTools from "../Editor/EditorTools/OBSEditorTools";
 import FfmpegDownloadButton from "../Editor/EditorTools/FfmpegDownloadButton";
 import getFfmpegPath from "../Editor/EditorTools/helpers/getFfmpegPath";
+import saveObsChapter from "../Editor/EditorTools/helpers/saveObsChapter";
 import {
   loadGeneratedAtMap,
   saveGeneratedAt,
 } from "../Editor/EditorTools/lib/audioGeneratedAt";
 import { doI18n } from "pankosmia-lib/i18n";
 
-function OBSEditorMuncher({
-  metadata,
-  debugRef,
-  i18nRef,
-  obs,
-  setObs,
-  navigationEnable = true,
-}) {
+/* Vérification des sauvegardes */
+const calculateChapterChecksum = (chapter) => {
+  if (!chapter) return 0;
+  let checksum = 0;
+  for (let i = 0; i < chapter.length; i++) {
+    checksum += md5(chapter[i] ?? "");
+  }
+  return checksum;
+};
+
+// Chapters that are loaded and differ from what was last loaded/saved
+const getModifiedChapterIndexes = (rows, chapterChecksums) =>
+  rows
+    .map((chapter, i) =>
+      chapter &&
+      chapter.length > 0 &&
+      chapterChecksums[i] &&
+      calculateChapterChecksum(chapter) !== chapterChecksums[i]
+        ? i
+        : -1,
+    )
+    .filter((i) => i >= 0);
+
+/**
+ * Ref API (optional):
+ *   ref.current.save()          -> Promise<boolean>  (saves every modified chapter)
+ *   ref.current.getIngredient() -> loaded chapters (array of paragraph arrays)
+ *   ref.current.isModified()    -> boolean
+ *
+ * New optional props:
+ *   showSaveButton   (default true)  render the built-in save button
+ *   onModifiedChange (bool) => void  called when the saved/modified state flips
+ */
+const OBSEditorMuncher = forwardRef(function OBSEditorMuncher(
+  {
+    metadata,
+    debugRef,
+    i18nRef,
+    obs,
+    setObs,
+    navigationEnable = true,
+    showSaveButton = true,
+    onModifiedChange,
+  },
+  ref,
+) {
   const theme = useTheme();
   const [ingredient, setIngredient] = useState([]);
   const [audioUrl, setAudioUrl] = useState("");
@@ -42,14 +89,25 @@ function OBSEditorMuncher({
   // One timestamp per paragraph: obs = [story, paragraph].
   const audioSegmentKey = `${obs[0]}:${obs[1]}`;
 
+  // Always the latest values, so save() never uses a stale closure
+  const ingredientRef = useRef(ingredient);
+  ingredientRef.current = ingredient;
+  const chapterChecksumsRef = useRef(chapterChecksums);
+  chapterChecksumsRef.current = chapterChecksums;
+  const localPathRef = useRef(metadata.local_path);
+  localPathRef.current = metadata.local_path;
+  const savingRef = useRef(false);
+  const editorContainerRef = useRef(null);
+
   /* Données de l'ingredient */
   const initIngredient = async () => {
     if (obs[0] < 0) obs[0] = 0;
     if (obs[0] > 50) obs[0] = 50;
-    if (ingredient[obs[0]]) {
+    const chapterIndex = obs[0];
+    if (ingredient[chapterIndex]) {
       return;
     }
-    let fileName = obs[0] <= 9 ? `0${obs[0]}` : obs[0];
+    let fileName = chapterIndex <= 9 ? `0${chapterIndex}` : chapterIndex;
     const ingredientLink = `/api/burrito/ingredient/raw/${metadata.local_path}?ipath=content/${fileName}.md`;
     let response = await getText(ingredientLink, debugRef.current);
     if (response.ok) {
@@ -58,17 +116,21 @@ function OBSEditorMuncher({
         .filter((_, index) => index % 2 === 0); // Lignes paires
       setIngredient((prevIngredient) => {
         const newIngredient = [...prevIngredient];
-        newIngredient[obs[0]] = chapterContent;
+        newIngredient[chapterIndex] = chapterContent;
         return newIngredient;
       });
       for (let i = 0; i < chapterContent.length; i++) {
-        initChecksums(obs[0], i, chapterContent[i]);
+        initChecksums(chapterIndex, i, chapterContent[i]);
       }
-      const newChapterChecksums = [...chapterChecksums];
-      newChapterChecksums[obs[0]] = calculateChapterChecksum(chapterContent);
-      setChapterChecksums(newChapterChecksums);
+      const newChapterChecksum = calculateChapterChecksum(chapterContent);
+      setChapterChecksums((prev) => {
+        const next = [...prev];
+        next[chapterIndex] = newChapterChecksum;
+        return next;
+      });
     }
   };
+
   const handleChange = (event) => {
     setIngredient((prevIngredient) => {
       const newIngredient = [...prevIngredient];
@@ -81,34 +143,44 @@ function OBSEditorMuncher({
     });
   };
 
-  /* Vérification des sauvegardes */
-  const calculateChapterChecksum = (chapter) => {
-    if (!chapter) return 0;
-    let checksum = 0;
-    for (let i = 0; i < chapter.length; i++) {
-      checksum += md5(chapter[i]);
-    }
-    return checksum;
-  };
-
   const initChecksums = (chapterIndex, paragraphIndex, content) => {
     const key = `${chapterIndex}-${paragraphIndex}`;
     const checksum = md5(content);
     setChecksums((prev) => ({ ...prev, [key]: checksum }));
   };
 
-  const isModified = () => isTextModified();
+  // Modified if ANY loaded chapter differs from what was loaded/saved
+  const isModified = useMemo(
+    () => getModifiedChapterIndexes(ingredient, chapterChecksums).length > 0,
+    [ingredient, chapterChecksums],
+  );
+  const isModifiedRef = useRef(isModified);
+  isModifiedRef.current = isModified;
 
-  const isTextModified = () => {
-    const chapterIndex = obs[0];
-    const originalChecksum = chapterChecksums[chapterIndex];
-    if (!originalChecksum) {
-      return false;
+  // Keep the latest callback without re-running effects
+  const onModifiedChangeRef = useRef(onModifiedChange);
+  onModifiedChangeRef.current = onModifiedChange;
+
+  // Notify the consumer when the saved/modified state flips
+  useEffect(() => {
+    onModifiedChangeRef.current?.(isModified);
+  }, [isModified]);
+
+  // Intercepter les tentatives de navigation
+  useEffect(() => {
+    if (window.electronAPI) {
+      window.electronAPI.setCanClose(!isModified);
     }
-    const currentChecksum = calculateChapterChecksum(ingredient[chapterIndex]);
+  }, [isModified]);
 
-    return originalChecksum !== currentChecksum;
-  };
+  // On unmount: nothing left to protect
+  useEffect(
+    () => () => {
+      window.electronAPI?.setCanClose(true);
+      onModifiedChangeRef.current?.(false);
+    },
+    [],
+  );
 
   const isAudioModified = async () => {
     const cc = String(obs[0]).padStart(2, "0");
@@ -137,34 +209,94 @@ function OBSEditorMuncher({
     return project.modified_epoch > mp3.modified_epoch;
   };
 
-  const updateChecksums = (chapterIndex) => {
-    const chapter = ingredient[chapterIndex];
-    if (!chapter) return;
-
-    setChecksums((prev) => {
-      const newChecksums = { ...prev };
-      chapter.forEach((content, paragraphIndex) => {
-        const key = `${chapterIndex}-${paragraphIndex}`;
-        newChecksums[key] = md5(content);
-      });
-      return newChecksums;
-    });
-
-    setChapterChecksums((prev) => {
-      const newChapterChecksums = [...prev];
-      newChapterChecksums[chapterIndex] = calculateChapterChecksum(chapter);
-      return newChapterChecksums;
-    });
-  };
-
   /* Systeme de sauvegarde */
-  const handleSaveOBS = async () => {
-    if (!ingredient || ingredient.length === 0) return;
-    for (let i = 0; i < ingredient.length; i++) {
-      if (!ingredient[i] || ingredient[i].length === 0) continue;
-      await uploadOBSIngredient(ingredient[i], i);
+
+  // Record what was actually uploaded as the new reference for this chapter
+  const markChapterSaved = useCallback((chapterIndex, chapterContent) => {
+    setChecksums((prev) => {
+      const next = { ...prev };
+      chapterContent.forEach((content, paragraphIndex) => {
+        next[`${chapterIndex}-${paragraphIndex}`] = md5(content ?? "");
+      });
+      return next;
+    });
+    setChapterChecksums((prev) => {
+      const next = [...prev];
+      next[chapterIndex] = calculateChapterChecksum(chapterContent);
+      return next;
+    });
+  }, []);
+
+  // Uploads every modified chapter; returns how many were saved. Throws on failure.
+  const saveModifiedChapters = useCallback(async () => {
+    const localPath = localPathRef.current;
+    const rows = ingredientRef.current;
+    const indexes = getModifiedChapterIndexes(
+      rows,
+      chapterChecksumsRef.current,
+    );
+    for (const chapterIndex of indexes) {
+      const chapterContent = rows[chapterIndex];
+      await saveObsChapter({
+        localPath,
+        chapterIndex,
+        chapterContent,
+        debug: debugRef.current,
+      });
+      markChapterSaved(chapterIndex, chapterContent);
     }
-  };
+    return indexes.length;
+  }, [debugRef, markChapterSaved]);
+
+  // Make sure the edit being typed has reached `ingredient` before reading it
+  const flushPendingEdits = useCallback(async () => {
+    const active = document.activeElement;
+    if (active && editorContainerRef.current?.contains(active)) {
+      active.blur();
+    }
+    await new Promise((resolve) =>
+      requestAnimationFrame(() => setTimeout(resolve, 0)),
+    );
+  }, []);
+
+  const runSave = useCallback(
+    async ({ silent = false } = {}) => {
+      if (savingRef.current) return false;
+      savingRef.current = true;
+      try {
+        if (!silent) await flushPendingEdits();
+        const savedCount = await saveModifiedChapters();
+        if (!silent && savedCount > 0) {
+          enqueueSnackbar(
+            `${doI18n("pages:core-local-workspace:saved", i18nRef.current)}`,
+            { variant: "success" },
+          );
+        }
+        return true;
+      } catch (err) {
+        enqueueSnackbar(
+          `${doI18n("pages:core-local-workspace:save_error", i18nRef.current)}: ${err?.message ?? err}`,
+          { variant: "error" },
+        );
+        return false;
+      } finally {
+        savingRef.current = false;
+      }
+    },
+    [flushPendingEdits, saveModifiedChapters, i18nRef],
+  );
+
+  const save = useCallback(() => runSave(), [runSave]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      save,
+      getIngredient: () => ingredientRef.current,
+      isModified: () => isModifiedRef.current,
+    }),
+    [save],
+  );
 
   // Vrai si le projet audio du paragraphe courant n'a pas de piste principale
   // exploitable (EDL vide ou projet absent). Compiler dans ce cas n'assemble
@@ -259,53 +391,6 @@ function OBSEditorMuncher({
     return true;
   };
 
-  const uploadOBSIngredient = async (ingredientItem, i) => {
-    let fileName = i <= 9 ? `0${i}` : i;
-    const obsString = await getStringifyIngredient(ingredientItem, fileName);
-    const payload = JSON.stringify({ payload: obsString });
-    const response = await postText(
-      `/api/burrito/ingredient/raw/${metadata.local_path}?ipath=content/${fileName}.md`,
-      payload,
-      debugRef,
-      "application/json",
-    );
-    if (response.ok) {
-      updateChecksums(i);
-    } else {
-      console.error(`Failed to save file ${fileName}`);
-      throw new Error(
-        `Failed to save file ${fileName}: ${response.status}, ${response.error}`,
-      );
-    }
-  };
-  const getOs = () => {
-    const os = ["Windows", "Linux", "Mac"];
-    return os.find((v) => navigator.userAgent.indexOf(v) >= 0);
-  };
-  const getStringifyIngredient = async (ingredientItem, fileName) => {
-    const response = await getText(
-      `/api/burrito/ingredient/raw/${metadata.local_path}?ipath=content/${fileName}.md`,
-      debugRef,
-    );
-    if (response.ok) {
-      const returnedText = response.text
-        .split(/\n\r?\n\r?/)
-        .map((line, index) => {
-          if (index % 2 === 1) {
-            return line.replaceAll(/\n/g, " ");
-          } else {
-            return ingredientItem[index / 2];
-          }
-        });
-      // Detecter l'os
-      if (getOs() === "Windows") {
-        return returnedText.join("\r\n\r\n");
-      } else {
-        return returnedText.join("\n\n");
-      }
-    }
-  };
-
   /* Gestion de l'audio */
   function AudioViewer({ chapter, paragraph }) {
     let chapterString = chapter < 10 ? `0${chapter}` : chapter;
@@ -327,26 +412,16 @@ function OBSEditorMuncher({
     }
   };
 
+  // Chapter change: autosave the modified chapters (silently), then load the new one
   useEffect(() => {
-    handleSaveOBS();
+    runSave({ silent: true });
     initIngredient().then();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [obs[0]]);
 
   useEffect(() => {
     updateIsExportingParaEnabled();
   }, [obs]);
-
-  // Intercepter les tentatives de navigation
-  useEffect(() => {
-    const isElectron = !!window.electronAPI;
-    if (isElectron) {
-      if (isModified()) {
-        window.electronAPI.setCanClose(false);
-      } else {
-        window.electronAPI.setCanClose(true);
-      }
-    }
-  }, [isModified]);
 
   const chapterTitle = (currentChapter[0] || "").replace(/^#+\s*/, "").trim();
 
@@ -411,7 +486,8 @@ function OBSEditorMuncher({
           obs={obs}
           setObs={setObs}
           isModified={isModified}
-          handleSaveOBS={handleSaveOBS}
+          onSave={save}
+          showSaveButton={showSaveButton}
           audioEnabled={audioEnabled}
           setAudioEnabled={setAudioEnabled}
           currentChapter={currentChapter}
@@ -448,7 +524,7 @@ function OBSEditorMuncher({
           closeLabel="Close"
         />
       </PanDialog>
-      <Box sx={{ mt: "120px", padding: 2 }}>
+      <Box ref={editorContainerRef} sx={{ mt: "120px", padding: 2 }}>
         <Stack>
           <MarkdownField
             currentRow={obs[1]}
@@ -474,6 +550,6 @@ function OBSEditorMuncher({
       </Box>
     </>
   );
-}
+});
 
 export default OBSEditorMuncher;
