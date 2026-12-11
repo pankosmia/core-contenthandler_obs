@@ -7,14 +7,14 @@ import {
   Header,
   AdvancedAppBar,
 } from "pankosmia-rcl";
-import { useContext, useState, useEffect } from "react";
+import { useContext, useState, useEffect, useRef } from "react";
 import { getJson } from "pankosmia-lib/http";
 import { doI18n } from "pankosmia-lib/i18n";
 import { enqueueSnackbar } from "notistack";
 import OBSViewerMuncher from "../components/obsMuncher/muncher/Viewer/OBSViewerMuncher";
 import OBSEditorMuncher from "../components/obsMuncher/muncher/Editor/OBSEditorMuncher";
+import SaveOBSButton from "../components/obsMuncher/muncher/Editor/EditorTools/SaveOBSButton";
 import { WrapperNav } from "../components/obsMuncher/wrapperMuncher/WrapperNav";
-import { Padding } from "@mui/icons-material";
 import OBSContext from "../components/obsMuncher/muncher/context/obsContext";
 import ObsNavigation from "../components/obsMuncher/wrapperMuncher/ObsNavigation";
 
@@ -25,6 +25,9 @@ export function MuncherTest() {
   const { debugRef } = useContext(debugContext);
   const { i18nRef } = useContext(i18nContext);
   const [currentBurrito, setCurrentBurrito] = useState(null);
+
+  // Save button outside the editor
+  const editorRef = useRef(null);
   const [modified, setModified] = useState(false);
 
   useEffect(() => {
@@ -73,8 +76,21 @@ export function MuncherTest() {
       <AdvancedAppBar
         navigation={metadata && <ObsNavigation obs={obs} setObs={setObs} />}
       />
-      <Box sx={{ paddingLeft: 2, paddingTop: 10, flexShrink: 0 }}>
+      <Box
+        sx={{
+          paddingLeft: 2,
+          paddingTop: 10,
+          flexShrink: 0,
+          display: "flex",
+          alignItems: "center",
+          gap: 1,
+        }}
+      >
         <WrapperNav flavor={"textStories"} obs={obs} setObs={setObs} />
+        <SaveOBSButton
+          onClick={() => editorRef.current?.save()}
+          disabled={!modified}
+        />
       </Box>
 
       <Box
@@ -101,6 +117,10 @@ export function MuncherTest() {
         {metadata && (
           <Box sx={{ flex: 1, margin: 5 }}>
             <OBSEditorMuncher
+              ref={editorRef}
+              key={metadata.local_path}
+              onModifiedChange={setModified}
+              showSaveButton={false}
               metadata={metadata}
               debugRef={debugRef}
               i18nRef={i18nRef}
