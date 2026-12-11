@@ -1,5 +1,5 @@
 import OBSEditorMuncher from "./Editor/OBSEditorMuncher";
 import OBSViewerMuncher from "./Viewer/OBSViewerMuncher";
-import OBSNavigator from "./Navigation/OBSNavigator";
+import ObsNavigation from "../wrapperMuncher/ObsNavigation";
 
-export { OBSEditorMuncher, OBSViewerMuncher, OBSNavigator };
+export { OBSEditorMuncher, OBSViewerMuncher, ObsNavigation };
